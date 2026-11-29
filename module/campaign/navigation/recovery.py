@@ -34,8 +34,8 @@ def centering_frame(session):
     panel = cv2.resize(field, (1920, 1080))[96:307, 25:243]
     players, _ = detect_markers(panel, np.eye(3), mode='compact')
     ground = None if arrow is None else np.asarray(arrow, float) + [0., goto.ARROW_GROUND_OFFSET]
-    evidence = dict(ground=ground, ring=players[0] if len(players) == 1 else None,
-                    offscreen=squad_offscreen(field))
+    offscreen = squad_offscreen(field, retry_bright_background=True) if arrow is None else squad_offscreen(field)
+    evidence = dict(ground=ground, ring=players[0] if len(players) == 1 else None, offscreen=offscreen)
     session.record('recovery_center_frame', field=field, **evidence)
     return evidence
 
