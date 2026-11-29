@@ -9,7 +9,7 @@ import numpy as np
 from module.campaign.vision.minimap import map_visible, minimap_control_visible
 from module.campaign.vision.frame import EXPANDED_ROI as EXPANDED_ROI, frame_inputs, observation_frame
 from module.campaign.vision.matching import (ACCEPT_COARSE_MARGIN, ACCEPT_PARAMETER_SPREAD_PX,
-                                             ACCEPT_ROAD_IOU, MapMatcher, point_in_coverage)
+                                             ACCEPT_ROAD_IOU, MapMatcher)
 from module.campaign.vision.barriers import affine_project, project_barriers, scene_anchor
 from module.campaign.map.map_state import StaticMap
 from module.campaign.map.catalog import chapter_map
@@ -96,10 +96,16 @@ class CampaignObserver:
                         barriers=[], blocks=[], mechanisms=[], barriers_observed=False, barrier_checks=[],
                         offscreen=None, viewport=None, roi_to_map=None,
                         objects_observed=False, story_markers=[], minimap_closed=self.minimap_closed(image))
+        mode, panel = self.minimap_mode_and_panel(image)
         if objects:
             detected = self.observe_objects(image)
             snapshot['objects'] = detected or []
             snapshot['objects_observed'] = detected is not None
+            if mode == 'expanded':
+                left, top, right, bottom = EXPANDED_ROI
+                snapshot['objects'] = [item for item in snapshot['objects']
+                                       if not (left <= item['position'][0] < right
+                                               and top <= item['position'][1] < bottom)]
         snapshot['offscreen'] = self.observe_offscreen(image)
         if chapter != self.chapter:
             self.chapter, self.map_info, self.matcher = chapter, None, None
@@ -111,7 +117,6 @@ class CampaignObserver:
             except (OSError, ValueError, KeyError) as exc:
                 logger.warning(f'第 {chapter} 章地图资源不可用，无法定位：{exc}')
         snapshot['map'] = self.map_info
-        mode, panel = self.minimap_mode_and_panel(image)
         if mode is None:
             return snapshot
         if objects:
@@ -279,10 +284,6 @@ class CampaignObserver:
         registration = dict(roi_to_map=matrix, a=result['a'], panel_size=list(panel.shape[1::-1]),
                             player_center=player)
         snapshot['coverage_size'] = list(panel.shape[1::-1])
-        polygons = result.get('coverage_polygons')
-        if polygons is not None:
-            snapshot['coverage_polygons'] = polygons
-            markers = [item for item in markers if point_in_coverage(item['position'], polygons)]
         snapshot['roi_to_map'] = [[float(value) for value in row] for row in matrix]
         positions = project_centers([item['position'] for item in markers], matrix)
         snapshot['enemies'] = [dict(item, position=position) for item, position in zip(markers, positions)

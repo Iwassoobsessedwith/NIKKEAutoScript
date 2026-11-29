@@ -423,7 +423,6 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         self.localized_report = None
         # 最近一次侦察/扫描配准的失败原因与面板道路占比：供调用方区分普通失败与探索前沿。
         self.scout_failure = None
-        self.scout_origin = self.scout_reference = None
         self.planned_enemy_click = None
         self.last_enemy_click = None
         self.planned_movement_click = None
@@ -802,19 +801,10 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
             if np.mean(terrain(panel) != terrain(self.win.capture())) > .03:
                 raise RuntimeError('定位期间道路还在变，不能用这次位置。')
             matrix = np.asarray(report['roi_to_map'])
-            polygons = report.get('coverage_polygons')
-            normal = goto.normal_enemy_markers(panel, matrix, mode='expanded')
+            report['enemy_markers'] = goto.normal_enemy_markers(panel, matrix, mode='expanded')
             from module.campaign.vision.perception import boss_enemy_markers
-            boss = boss_enemy_markers(panel, matrix, mode='expanded')
-            if polygons is not None:
-                from module.campaign.vision.matching import point_in_coverage
-                inverse = np.linalg.inv(matrix)
-                normal = [pt for pt, panel_pt in zip(normal, project_centers(normal, inverse))
-                          if point_in_coverage(panel_pt, polygons)]
-                boss = [pt for pt, panel_pt in zip(boss, project_centers(boss, inverse))
-                        if point_in_coverage(panel_pt, polygons)]
-            report['enemy_markers'] = normal
-            report['enemy_markers_by_kind'] = {'normal': normal, 'boss': boss}
+            report['enemy_markers_by_kind'] = {
+                'normal': report['enemy_markers'], 'boss': boss_enemy_markers(panel, matrix, mode='expanded')}
             logger.info(f"展开地图定位成功：第 {attempt + 1} 次尝试，小队位置 {points_text(report['position'])}，"
                         f"道路重合度 {float(report['road_iou']):.3f}，"
                         f"面板上有 {len(report['enemy_markers'])} 个敌人标记，耗时 {watch}")
@@ -1063,25 +1053,18 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         """
         matrix = np.asarray(report['roi_to_map'], float)
         height, width = panel.shape[:2]
-        polygons = report.get('coverage_polygons')
-        enemies = self.panel_enemies(panel, matrix, coverage_polygons=polygons)
-        payload = dict(
-            localization='accepted', roi_to_map=matrix.tolist(), coverage_size=[width, height],
-            minimap={'mode': 'expanded', 'size': [width, height]}, enemies=enemies)
-        if polygons is not None:
-            payload['coverage_polygons'] = polygons
-        changes = self.owner.state.update(payload, advance=False)
+        enemies = self.panel_enemies(panel, matrix)
+        changes = self.owner.state.update(dict(
+            localization='accepted', roi_to_map=matrix.tolist(),
+            minimap={'mode': 'expanded', 'size': [width, height]}, enemies=enemies), advance=False)
         detail = describe_changes({key: value for key, value in changes.items()
                                    if key.startswith('enemies_')})
         if detail:
             logger.info(f'展开地图敌人状态更新：{detail}')
 
-    def panel_enemies(self, panel, matrix, coverage_polygons=None):
+    def panel_enemies(self, panel, matrix):
         """把面板上的敌人标记按本帧配准投到底图，返回可直接并进状态的记录（含类型与置信度）。"""
         _, markers = self.owner.observer.minimap_markers(panel, 'expanded')
-        if coverage_polygons is not None:
-            from module.campaign.vision.matching import point_in_coverage
-            markers = [item for item in markers if point_in_coverage(item['position'], coverage_polygons)]
         positions = project_centers([item['position'] for item in markers], np.asarray(matrix, float))
         size = self.owner.state.size
         return [dict(item, position=position) for item, position in zip(markers, positions)
@@ -1199,42 +1182,18 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         options = {'expected_squad': expected} if expected is not None else {}
         if known_squad is not None:
             options['known_squad'] = known_squad
-        origin = None
-        if (expanded and known_squad is not None
-                and self.owner.last_snapshot is not None
-                and self.owner.last_snapshot.get('localization') == 'accepted'
-                and self.owner.last_snapshot.get('roi_to_map') is not None
-                and (self.owner.last_snapshot.get('minimap') or {}).get('mode') == 'compact'
-                and self.reusable_report() is not None):
-            origin = (self.owner.last_snapshot['roi_to_map'], self.inputs, self.gestures)
         self.win.reset_minimap(expanded=expanded, reset=expanded and known_squad is None)
         field = self.win.client()
         self.identity(field)
         snapshot = self.observe_frame(field, **options)
-        if (origin is not None and self.inputs == origin[1] + 1 and self.gestures == origin[2]
-                and snapshot.get('localization') == 'accepted' and snapshot.get('roi_to_map') is not None):
-            self.scout_reference = dict(
-                compact=origin[0],
-                center=project(np.asarray(snapshot['roi_to_map'], float), goto.EXPANDED_CENTER).tolist(),
-                gestures=self.gestures,
-            )
         if retry_localization and expanded and snapshot.get('localization') != 'accepted':
-            # 死胡同或贴边视野下 60px 微移可能仍缺道路特征，按有限序列递增到标准换视野幅度再停。
-            retry_pans = (
-                ((1., 0.), EXPANDED_RETRY_PIXELS),
-                ((1., 0.), PAN_PIXELS),
-                ((0., 1.), PAN_PIXELS),
-            )
-            for idx, (direction, distance) in enumerate(retry_pans, 1):
-                logger.info(f'展开地图定位未通过：平移 {distance:.0f} 客户区像素后重试'
-                            f'（{idx}/{len(retry_pans)}）。')
-                self.pan_expanded(direction, distance=distance)
-                field = self.win.client()
-                self.identity(field)
-                snapshot = self.observe_frame(field, **options)
-                if snapshot.get('localization') == 'accepted':
-                    break
-            else:
+            logger.info(f'展开地图定位未通过：小幅平移 {EXPANDED_RETRY_PIXELS:.0f} 客户区像素后重试（1/1）。')
+            self.win.capture()
+            self.pan_expanded((1., 0.), distance=EXPANDED_RETRY_PIXELS)
+            field = self.win.client()
+            self.identity(field)
+            snapshot = self.observe_frame(field, **options)
+            if snapshot.get('localization') != 'accepted':
                 self.owner.last_snapshot = snapshot
                 self.preview(field)
                 raise RuntimeError('展开地图平移重试后仍未定位成功；停止目标选择并请求人工复核。')
@@ -1373,9 +1332,6 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
                           for item in snapshot.get('enemies', []) if item.get('kind') == 'boss']})
         if snapshot.get('squad_source') == 'known':
             report['squad_source'] = 'known'
-        reference = self.scout_reference
-        if reference is not None and reference.get('gestures') == self.gestures:
-            report['scout_reference'] = reference
         self.localized_report = {'report': report, 'gestures': self.gestures}
 
     def reusable_report(self):
@@ -1388,11 +1344,7 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         cached = self.localized_report
         if cached is None or cached['gestures'] != self.gestures:
             return None
-        report = dict(cached['report'])
-        if ('scout_reference' not in report and self.scout_reference is not None
-                and self.scout_reference.get('gestures') == self.gestures):
-            report['scout_reference'] = self.scout_reference
-        return report
+        return dict(cached['report'])
 
     def pan_expanded(self, direction, distance=PAN_PIXELS, settle=PAN_SETTLE_SECONDS):
         """在展开面板里沿客户区方向拖一次换视野；起止点以面板中心对称，拖动经输入闸门发送。
@@ -1463,7 +1415,6 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         self.camera_gain = 1.
         self.last_plan_enemy_ring = False
         self.scout_failure = None
-        self.scout_origin = self.scout_reference = None
         self.owner.last_snapshot = None
 
     def recover_center(self, mechanism_position=None, allow_unlocalized=False, *, for_scan=False):
@@ -1501,31 +1452,18 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         self.record('recovery_position_result', snapshot=snapshot, confirmed=confirmed)
         return snapshot
 
-    def scout_begin(self, snapshot=None):
+    def scout_begin(self):
         """侦察前确保地图已展开；沿用补视野面板，不为回正额外收起再开。
 
-        仅从当前已配准的紧凑视野实际开图时记录原矩阵，与首次无平移的稳定展开帧配对；
-        若沿用补视野已展开的同一视野且已有同手势基准，则保留该基准供后续镜头规划复用。
+        小队位置由调用方可信快照提供，侦察用每帧配准定位视口，不要求面板中心就是小队。
         """
         self.check()
-        self.scout_origin = None
         self.scout_drifted = False
-        inputs = self.inputs
         goto.map_open(self.win, reset=False)
-        if not (self.inputs == inputs and self.scout_reference is not None
-                and self.scout_reference.get('gestures') == self.gestures):
-            self.scout_reference = None
-        if (snapshot is not None and snapshot is self.owner.last_snapshot
-                and snapshot.get('localization') == 'accepted' and snapshot.get('roi_to_map') is not None
-                and (snapshot.get('minimap') or {}).get('mode') == 'compact'
-                and self.inputs == inputs + 1 and self.reusable_report() is not None):
-            self.scout_origin = snapshot['roi_to_map']
 
     def scout_end(self):
         """侦察结束收回紧凑小地图；调用方保留侦察前小队坐标，并重新配准当前视野。"""
         goto.map_close(self.win)
-        if self.scout_reference is not None:
-            self.scout_reference['gestures'] = self.gestures
 
     def scout_locate(self, tag, *, scan_origin=False):
         """只配准展开侦察视口，不检测或约束小队圆环，独立道路配准通过后才采用本帧敌人。
@@ -1541,7 +1479,6 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         if getattr(self, 'scout_drifted', False) and not scan_origin:
             goto.map_open(self.win, reset=True)
             self.scout_drifted = False
-        origin, self.scout_origin = self.scout_origin, None
         retries = ((PAN_PIXELS, 0.), (-PAN_PIXELS, PAN_PIXELS)) if scan_origin else ((EXPANDED_RETRY_PIXELS, 0.),)
         for attempt in range(len(retries) + 1):
             if attempt:
@@ -1568,9 +1505,6 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
                 if np.mean(road != terrain(self.win.capture())) <= .03:
                     self.scout_failure = None
                     self.scout_drifted = False
-                    if attempt == 0 and origin is not None:
-                        self.scout_reference = dict(compact=origin, center=project(
-                            report['roi_to_map'], goto.EXPANDED_CENTER).tolist())
                     return panel, report
             blue = float(np.mean(road))
             self.scout_failure = {'reason': reason, 'blue_ratio': blue}
@@ -1743,14 +1677,10 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         """
         matrix = np.asarray(report['roi_to_map'], float)
         height, width = panel.shape[:2]
-        polygons = report.get('coverage_polygons')
-        enemies = self.panel_enemies(panel, matrix, coverage_polygons=polygons)
-        payload = dict(
-            localization='accepted', roi_to_map=matrix.tolist(), coverage_size=[width, height],
-            minimap={'mode': 'expanded', 'size': [width, height]}, enemies=enemies)
-        if polygons is not None:
-            payload['coverage_polygons'] = polygons
-        changes = self.owner.state.update(payload, advance=False)
+        enemies = self.panel_enemies(panel, matrix)
+        changes = self.owner.state.update(dict(
+            localization='accepted', roi_to_map=matrix.tolist(),
+            minimap={'mode': 'expanded', 'size': [width, height]}, enemies=enemies), advance=False)
         detail = describe_changes(changes) or '无新增敌人或观测区域'
         logger.info(f"侦察帧配准位置 {points_text(report['position'])}：检测敌人 {len(enemies)} 个，{detail}")
         self.preview(self.trace.last_field)

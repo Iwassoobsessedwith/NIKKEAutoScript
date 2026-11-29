@@ -472,26 +472,6 @@ def anchor_viewport(session, matrix, reference, squad_position, limit=900., *, k
     return translation @ matrix
 
 
-def scout_camera_reference(session, observation, start):
-    """复核侦察开图前后的紧凑视野，返回同视野展开中心到当前注视点的底图偏移。
-
-    只使用首次平移之前稳定配准的展开中心。新紧凑帧须独立通过配准，注视点偏移不超过
-    12 地图像素，两轴局部投影变化均不超过 12%；任一条件不满足就走现场开图标定。
-    """
-    cached = observation.get('scout_reference')
-    if cached is None or cached['gestures'] != session.gestures or start['status'] != 'accepted':
-        return None
-    gaze = np.asarray(goto.GAZE)
-    previous = cached['compact']
-    if np.linalg.norm(project(previous, gaze) - start['viewport']) > 12:
-        return None
-    before = jacobian(previous, gaze)
-    after = jacobian(start['matrix'], gaze)
-    if np.any(np.linalg.norm(after - before, axis=0) > .12 * np.linalg.norm(before, axis=0)):
-        return None
-    return start['viewport'] - np.asarray(cached['center'])
-
-
 def prepare_compact_reference(session, matcher, start, squad_position, *, known_squad=False):
     """首次镜头拖动前建立同一视野的展开中心与紧凑注视点偏移，不用小队坐标代替镜头基准。
 
@@ -600,7 +580,7 @@ def plan_world_move_compact(session, observation, target, max_pans=12, batch_lim
     证据只在本次规划内保留，允许跨过一帧不可信定位，但不使用该帧参与匹配；两参考帧最多
     相隔两次平移，累计镜头路程不超过 450 地图像素。重新锚定、缩放跳变或超限时丢弃证据；
     辅助失败继续原落点和拖动流程，不为等待可靠帧增加拖动。
-    紧凑起点优先复核本次侦察的同视野展开基准；无有效基准时在实际拖动前开合地图标定。
+    来自紧凑快照的小队位置没有展开 ROI 基准；需要拖动时先开合地图建立同视野校正基准。
     已知小队模式只定位视野，不回正或重找圆环；基准失败在拖动前停止，不留到跟踪丢失后处理。
     单次预计面板位移不超过短边四分之一，为帧间道路保留重叠；总平移次数不增加。
     脚圈已匹配时，点击前的新帧由 confirm_ring_click 独立复核，不将复核失败交给展开恢复。
@@ -646,15 +626,12 @@ def plan_world_move_compact(session, observation, target, max_pans=12, batch_lim
     if observation.get('roi_to_map') is not None:
         reference = (np.asarray(start['viewport'], float)
                      - project(np.asarray(observation['roi_to_map'], float), goto.EXPANDED_CENTER))
-    elif observation.get('minimap_mode') == 'compact':
-        reference = scout_camera_reference(session, observation, start)
-        if reference is not None:
-            session.emit(camera_reference='scout', camera_reference_offset=np.round(reference, 1).tolist())
-        elif float(np.linalg.norm(target - start['viewport'])) > goto.SQUAD_REACH:
-            field, panel, road, valid, start, reference = prepare_compact_reference(
-                session, matcher, start, squad_position, known_squad=viewport_only)
-            if callable(camera_enemy_check):
-                camera_enemy_check(field)
+    elif (observation.get('minimap_mode') == 'compact'
+          and np.linalg.norm(target - start['viewport']) > goto.SQUAD_REACH):
+        field, panel, road, valid, start, reference = prepare_compact_reference(
+            session, matcher, start, squad_position, known_squad=viewport_only)
+        if callable(camera_enemy_check):
+            camera_enemy_check(field)
     matrix, scale_a, road_prev = start['matrix'], start['a'], road
     ring_previous = None
     ring_pan, ring_scale, ring_path = 0, scale_a, 0.
