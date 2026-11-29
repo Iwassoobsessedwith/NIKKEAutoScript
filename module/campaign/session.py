@@ -202,8 +202,8 @@ def _scan_panel_footprint(panel_shape, matrix):
     ])
     if not np.isfinite(jacobian).all():
         return None
-    u = np.linspace(0., max(1., width - 1.), 17)
-    v = np.linspace(0., max(1., height - 1.), 17)
+    u = np.linspace(0., max(1., width - 1.), 33)
+    v = np.linspace(0., max(1., height - 1.), 33)
     uu, vv = np.meshgrid(u, v)
     homogeneous = np.column_stack([uu.ravel(), vv.ravel(), np.ones(uu.size)]) @ matrix.T
     valid = np.isfinite(homogeneous[:, 2]) & (homogeneous[:, 2] > 1e-6)
@@ -423,6 +423,7 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         self.localized_report = None
         # 最近一次侦察/扫描配准的失败原因与面板道路占比：供调用方区分普通失败与探索前沿。
         self.scout_failure = None
+        self.scout_drifted = False
         self.planned_enemy_click = None
         self.last_enemy_click = None
         self.planned_movement_click = None
@@ -858,10 +859,10 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
             return target
         raise ValueError(f'附近道路均无法生成短移落点：{failure}')
 
-    def confirm_barriers(self, snapshot):
-        """只平移镜头确认当前可见光幕，返回已有小队坐标与新视口配准，不发送地面点击。"""
+    def confirm_barriers(self, snapshot, *, update_state=True):
+        """复核当前可见光幕并返回新快照，调用方可推迟合并以保留同拍扫描确认。"""
         from module.campaign.navigation.barrier_navigation import confirm_visible
-        return confirm_visible(self, snapshot)
+        return confirm_visible(self, snapshot, update_state=update_state)
 
     def review_barrier(self, snapshot, identifier):
         """居中复核指定封锁，只有两帧可信结果才允许该编号的光幕被消除。"""
@@ -1434,9 +1435,10 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         """
         from module.campaign.navigation.recovery import centered, centering_frame, recenter_squad
 
+        initial_gain = getattr(self, 'camera_gain', 1.)
         self.reset_navigation()
         self.begin_target('recovery')
-        icon_clicked = recenter_squad(self, mechanism_position=mechanism_position)
+        icon_clicked = recenter_squad(self, mechanism_position=mechanism_position, initial_gain=initial_gain)
         self.reset_navigation()
         self.begin_target('position')
         snapshot = self.snapshot(keep_expanded=for_scan,
@@ -1456,10 +1458,11 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         """侦察前确保地图已展开；沿用补视野面板，不为回正额外收起再开。
 
         小队位置由调用方可信快照提供，侦察用每帧配准定位视口，不要求面板中心就是小队。
+        上次拖图偏移时先复位，切换失败则保留待复位标记。
         """
         self.check()
+        goto.map_open(self.win, reset=bool(self.scout_drifted))
         self.scout_drifted = False
-        goto.map_open(self.win, reset=False)
 
     def scout_end(self):
         """侦察结束收回紧凑小地图；调用方保留侦察前小队坐标，并重新配准当前视野。"""
@@ -1550,7 +1553,7 @@ class CampaignSession(CampaignBattleActions, NavigationSession):
         """按面板像素向量发送一次展开地图拖动，返回实际发送的偏移；过短不拖动返回 None。
 
         先等待拖动响应；后续 scout_locate 比较连续道路帧，惯性未停时有限换帧复核。
-        拖动前检查停止与窗口。
+        拖动由 pan_expanded 复核窗口、停止及当前帧的场景和展开态。
         """
         offset = np.asarray(offset, float)
         length = float(np.linalg.norm(offset))

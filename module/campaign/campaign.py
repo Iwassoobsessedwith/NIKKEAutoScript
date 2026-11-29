@@ -206,9 +206,16 @@ class Campaign(ModuleBase):
 
         direction 是客户区方向向量（1,0 表示向右拖），起终点以面板中心对称，位移为
         MINIMAP_PAN_PIXELS。拖动只平移地图视图，小队本身不动：这样原本只露出一小块路的视图
-        会换成道路更完整的一段，配准的道路 IoU 与候选分差通常都会变好。拖动后等待视图停稳，
-        调用方负责重新截图并观测。
+        会换成道路更完整的一段。输入前取新截图确认展开态，拖动后等待视图停稳，
+        由调用方重新截图并观测。
         """
+        self.device.screenshot()
+        image = cv2.cvtColor(self.device.image, cv2.COLOR_RGB2BGR)
+        controller = getattr(self, 'scene_controller', None)
+        if controller is not None:
+            controller.raise_if_needed(image, known_only=True)
+        if not self.minimap_expanded(image):
+            raise RuntimeError('拖动前未确认展开地图面板。')
         left, top, right, bottom = EXPANDED_ROI
         center = ((left + right) // 2, (top + bottom) // 2)
         half = MINIMAP_PAN_PIXELS // 2
@@ -366,17 +373,19 @@ class Campaign(ModuleBase):
         if offscreen is not None:
             logger.info(f"小队已离开画面：画面边缘标记中心 {offscreen['center']}，朝向 {offscreen['direction']}°")
 
-    def plan_tick(self, snapshot, advance=True, preferred_goal=None):
+    def plan_tick(self, snapshot, advance=True, preferred_goal=None, *, observation_changes=None):
         """一轮决策：把观测并进运行状态，按光幕刷新可行路网，选出下一个目标并打一行日志。
 
         不发送任何输入。返回目标描述或 None（章节地图底图不可用）。
         可行路网必须在选目标之前刷新：光幕集合变了还用上一轮的切开图，可达性判的就是过期事实。
         advance 为假用于同一轮内的补视野、复核帧与重新决策，不推进决策轮数（见 RunState.update）。
         preferred_goal 仅由执行层传入已确认的续行目标；仍刷新观测与路网，执行前照常经过侦察和 Boss 检查。
+        observation_changes 仅在执行层已将同一快照合入本拍时传入，以保留变更日志及避免重复合并。
         决策行带上本轮耗时：候选的行走距离要各自重算距离场，是这一步的主要开销，几次决策的耗时能直接对比。
         """
         watch = Stopwatch()
-        changes = self.state.update(snapshot, advance=advance)
+        changes = (self.state.update(snapshot, advance=advance)
+                   if advance or observation_changes is None else observation_changes)
         chart = self.ensure_chart(self.current_chapter)
         if chart is None or chart.road is None:
             self.last_goal, self.last_routes = None, None
